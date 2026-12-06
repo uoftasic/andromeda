@@ -110,13 +110,15 @@ module csr_unit
   end
 
   // ---------------------------------------------------------------------------
-  // req_op: new value to write. Encoding (PROPOSED, must match alu_bru):
-  // req_op = {is_imm, funct3[1:0]}, so req_op[1:0] is 01 RW / 10 RS / 11 RC.
+  // req_op: new value to write. Encoding follows csr_op_e in andromeda_pkg
+  // (CSR_RW, CSR_RS, CSR_RC, CSR_RWI, CSR_RSI, CSR_RCI), low CSR_OP_W bits.
   // For immediate forms alu_bru puts zero-extended zimm on req_wdata.
   // ---------------------------------------------------------------------------
-  localparam logic [1:0] REQ_RW = 2'b01;
-  localparam logic [1:0] REQ_RS = 2'b10;
-  localparam logic [1:0] REQ_RC = 2'b11;
+  logic req_rw, req_rs, req_rc;
+
+  assign req_rw = (OP_W'(req_op) == CSR_RW) || (OP_W'(req_op) == CSR_RWI);
+  assign req_rs = (OP_W'(req_op) == CSR_RS) || (OP_W'(req_op) == CSR_RSI);
+  assign req_rc = (OP_W'(req_op) == CSR_RC) || (OP_W'(req_op) == CSR_RCI);
 
   logic [XLEN-1:0] wdata;
   logic            do_write;   // the instruction writes the CSR at all
@@ -124,15 +126,15 @@ module csr_unit
   logic            csr_we;     // qualified write enable for the per-CSR logic
 
   always_comb begin
-    case (req_op[1:0])
-      REQ_RW:  wdata = req_wdata;
-      REQ_RS:  wdata = rdata |  req_wdata;
-      REQ_RC:  wdata = rdata & ~req_wdata;
-      default: wdata = rdata;
-    endcase
+    if      (req_rw) wdata = req_wdata;
+    else if (req_rs) wdata = rdata |  req_wdata;
+    else if (req_rc) wdata = rdata & ~req_wdata;
+    else             wdata = rdata;
   end
 
-  assign do_write = (req_op[1:0] == REQ_RW) || (req_wdata != '0);
+  // RS/RC with a zero mask don't write. Note: the spec keys this on rs1 == x0,
+  // not on the value; that needs an extra bit from alu_bru.
+  assign do_write = req_rw || ((req_rs || req_rc) && (req_wdata != '0));
 
   // Unimplemented address, or a write to a read-only CSR (addr[11:10] == 11)
   assign illegal  = !addr_hit || (do_write && req_addr[11:10] == 2'b11);
@@ -168,40 +170,97 @@ module csr_unit
       mtval_q        <= '0;
       mcycle_q       <= '0;
       minstret_q     <= '0;
+      irq_pending    <= 0;
     end
     else begin
-      if(csr_we)begin
-        case (req_addr)
-          CSR_FFLAGS:    fflags_q <= wdata[FFLAGS_W-1:0];
-          CSR_FRM:       frm_q    <= wdata[RM_W-1:0];
-          CSR_FCSR:      begin
-            frm_q    <= wdata[7:5];
-            fflags_q <= wdata[4:0];
-          end
-          CSR_MSTATUS:   begin
-            mstatus_mie_q  <= wdata[MSTATUS_MIE_BIT];
-            mstatus_mpie_q <= wdata[MSTATUS_MPIE_BIT];
-            mstatus_fs_q   <= wdata[MSTATUS_FS_LSB +: 2];
-          end
-          CSR_MIE:       begin
-            mie_mtie_q <= wdata[IRQ_M_TIMER];
-            mie_meie_q <= wdata[IRQ_M_EXTERNAL];
-          end
-          CSR_MTVEC:     mtvec_q    <= {wdata[XLEN-1:2], 2'b00};  // direct mode only
-          CSR_MSCRATCH:  mscratch_q <= wdata;
-          CSR_MEPC:      mepc_q     <= {wdata[XLEN-1:2], 2'b00};
-          CSR_MCAUSE:    mcause_q   <= wdata;
-          CSR_MTVAL:     mtval_q    <= wdata;
-          CSR_MCYCLE:    mcycle_q[31:0]    <= wdata;
-          CSR_MCYCLEH:   mcycle_q[63:32]   <= wdata;
-          CSR_MINSTRET:  minstret_q[31:0]  <= wdata;
-          CSR_MINSTRETH: minstret_q[63:32] <= wdata;
-          default: ;     // misa: WARL, writes ignored; mhartid caught by illegal
-        endcase
+      // Free-running counters and accrued FP flags. These sit outside the
+      // trap/CSR chain so a trap cycle doesn't skip them; a CSR write to the
+      // same register below comes later and wins.
+      mcycle_q   <= mcycle_q + 64'd1;
+      minstret_q <= minstret_q + 64'(instret_inc);
+      if(fflags_accrue != '0)begin
+        fflags_q     <= fflags_q | fflags_accrue;
+        mstatus_fs_q <= 2'b11;   // Dirty
+      end
+
+      // The ROB must not raise trap_valid while a CSR request is in flight,
+      // or the write below is dropped.
+      if(trap_valid)begin
+        mepc_q <= {trap_pc[XLEN-1:2], 2'b00};
+        // A pending external interrupt already saved MIE into MPIE and
+        // cleared MIE; saving again would lose the original MIE.
+        if(!irq_pending)begin
+          mstatus_mpie_q <= mstatus_mie_q;
+          mstatus_mie_q <= 0;
+        end
+        // Any trap consumes the pending interrupt. If the ROB took an
+        // exception instead, the level-sensitive line re-raises it after MRET.
+        irq_pending <= 0;
+        mtval_q <= trap_tval;
+        mcause_q <= {trap_is_irq, {(XLEN-1-EXC_CAUSE_W){1'b0}}, trap_cause};
+      end
+      else if(mret_valid)begin
+        mstatus_mie_q <= mstatus_mpie_q;
+        mstatus_mpie_q <= 1'b1;
+      end
+      // Only an enabled external interrupt is taken; clearing MIE here keeps
+      // it from re-firing until MRET. irq_pending holds until the ROB takes a trap.
+      // Deferred while a CSR request is in flight so its write isn't dropped.
+      else if(irq_external && mie_meie_q && mstatus_mie_q && !req_valid)begin
+        mepc_q <= {trap_pc[XLEN-1:2], 2'b00};
+        mstatus_mpie_q <= mstatus_mie_q;
+        mstatus_mie_q <= 0;
+        mtval_q <= trap_tval;
+        mcause_q <= {1'b1, {(XLEN-1-EXC_CAUSE_W){1'b0}}, EXC_CAUSE_W'(IRQ_M_EXTERNAL)};
+        irq_pending <= 1;
+      end
+      else begin
+        if(csr_we)begin
+          case (req_addr)
+            CSR_FFLAGS:    begin
+              fflags_q     <= wdata[FFLAGS_W-1:0];
+              mstatus_fs_q <= 2'b11;
+            end
+            CSR_FRM:       begin
+              frm_q        <= wdata[RM_W-1:0];
+              mstatus_fs_q <= 2'b11;
+            end
+            CSR_FCSR:      begin
+              frm_q        <= wdata[7:5];
+              fflags_q     <= wdata[4:0];
+              mstatus_fs_q <= 2'b11;
+            end
+            CSR_MSTATUS:   begin
+              // While an interrupt is pending, MIE/MPIE already hold the trap
+              // state; a write here would re-enable MIE or lose the saved MPIE.
+              if(!irq_pending)begin
+                mstatus_mie_q  <= wdata[MSTATUS_MIE_BIT];
+                mstatus_mpie_q <= wdata[MSTATUS_MPIE_BIT];
+              end
+              mstatus_fs_q   <= wdata[MSTATUS_FS_LSB +: 2];
+            end
+            CSR_MIE:       begin
+              mie_mtie_q <= wdata[IRQ_M_TIMER];
+              mie_meie_q <= wdata[IRQ_M_EXTERNAL];
+            end
+            CSR_MTVEC:     mtvec_q    <= {wdata[XLEN-1:2], 2'b00};  // direct mode only
+            CSR_MSCRATCH:  mscratch_q <= wdata;
+            CSR_MEPC:      mepc_q     <= {wdata[XLEN-1:2], 2'b00};
+            CSR_MCAUSE:    mcause_q   <= wdata;
+            CSR_MTVAL:     mtval_q    <= wdata;
+            CSR_MCYCLE:    mcycle_q[31:0]    <= wdata;
+            CSR_MCYCLEH:   mcycle_q[63:32]   <= wdata;
+            CSR_MINSTRET:  minstret_q[31:0]  <= wdata;
+            CSR_MINSTRETH: minstret_q[63:32] <= wdata;
+            default: ;     // misa: WARL, writes ignored; mhartid caught by illegal
+          endcase
+        end
       end
     end
   end
 
-
+  assign mtvec = mtvec_q;
+  assign mepc = mepc_q;
+  assign frm  = frm_q;
 
 endmodule
